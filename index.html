@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>我家 3D 模型</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #e8ecef; font-family: "Microsoft JhengHei", "PingFang TC", sans-serif; }
+  #panel { position: fixed; top: 14px; left: 14px; background: rgba(255,255,255,.93); border-radius: 12px; padding: 12px 14px; box-shadow: 0 4px 18px rgba(0,0,0,.12); max-width: 260px; }
+  #panel h1 { font-size: 16px; margin: 0 0 10px; }
+  .grp { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  button { border: 1px solid #ccd3dc; background: #fff; border-radius: 8px; padding: 6px 10px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  button.on { background: #2d6cdf; color: #fff; border-color: #2d6cdf; }
+  #hint { font-size: 12px; color: #667; line-height: 1.6; }
+  .label { position: fixed; transform: translate(-50%, -50%); background: rgba(30,40,60,.78); color: #fff; font-size: 13px; padding: 3px 10px; border-radius: 999px; pointer-events: none; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>🏠 我家 3D 模型</h1>
+  <div class="grp" id="views"></div>
+  <div class="grp">
+    <button id="cut" class="on">剖面（掀開屋頂）</button>
+    <button id="spin" class="on">自動旋轉</button>
+  </div>
+  <div id="hint">左鍵拖曳：旋轉<br>滾輪：縮放　右鍵拖曳：平移</div>
+</div>
+<div id="labels"></div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// =====================================================================
+// 1. 基本設定：場景、相機、渲染器、滑鼠控制
+// =====================================================================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe8ecef);
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.05, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.autoRotateSpeed = 0.6;
+
+// =====================================================================
+// 2. 座標系統：全部用「平面圖上的公分」來寫，比較好對照格局圖
+//    X：沿圖面下緣往右（0 = 左邊尖角，1405 = 右下角）
+//    Y：沿圖面右緣往上（0 = 下緣，1008 = 右上角）
+//    Z：離地高度
+// =====================================================================
+const OX = 7.02, OY = 5.04;                              // 讓整間房子置中
+const W = (X, Y, Z = 0) => new THREE.Vector3(X / 100 - OX, Z / 100, -(Y / 100 - OY));
+const root = new THREE.Group();
+root.position.set(-OX, 0, OY);
+scene.add(root);
+const H = 280;                                           // 天花板高度（公分）
+
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+// =====================================================================
+// 3. 材質：用程式「畫」出木地板、磁磚、大理石、磚牆的花紋
+// =====================================================================
+function tex(w, h, draw, rep = 1) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rep, rep);
+  t.anisotropy = 8;
+  return t;
+}
+const shade = (hex, d) => { const c = new THREE.Color(hex); c.offsetHSL(0, 0, d); return '#' + c.getHexString(); };
+
+const planks = (base) => tex(512, 512, (g, w, h) => {      // 木地板（一張圖 = 1.2 公尺）
+  const rows = 6, rh = h / rows;
+  for (let r = 0; r < rows; r++) {
+    let x = -rnd() * w;
+    while (x < w) {
+      const len = w * (0.5 + rnd() * 0.6);
+      for (const xx of [x, x + w]) {
+        g.fillStyle = shade(base, (rnd() - .5) * .07);
+        g.fillRect(xx, r * rh, len, rh);
+        g.strokeStyle = 'rgba(0,0,0,.05)';
+        for (let k = 0; k < 7; k++) { const yy = r * rh + rnd() * rh; g.beginPath(); g.moveTo(xx, yy); g.lineTo(xx + len, yy + (rnd() - .5) * 8); g.stroke(); }
+        g.fillStyle = 'rgba(0,0,0,.2)'; g.fillRect(xx, r * rh, 2, rh);
+      }
+      x += len;
+    }
+    g.fillStyle = 'rgba(0,0,0,.18)'; g.fillRect(0, r * rh, w, 1.5);
+  }
+}, 1 / 1.2);
+
+const tiles = (base, size) => tex(256, 256, (g, w, h) => {  // 方磚
+  g.fillStyle = base; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 400; i++) { g.fillStyle = `rgba(${rnd() > .5 ? 255 : 0},${rnd() > .5 ? 255 : 0},${rnd() > .5 ? 255 : 0},.03)`; g.fillRect(rnd() * w, rnd() * h, 14, 14); }
+  g.fillStyle = 'rgba(0,0,0,.25)'; g.fillRect(0, 0, w, 3); g.fillRect(0, 0, 3, h);
+}, 1 / size);
+
+const mosaic = tex(256, 256, (g, w, h) => {                 // 浴室馬賽克
+  g.fillStyle = '#e8eef0'; g.fillRect(0, 0, w, h);
+  const n = 10, s = w / n;
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { g.fillStyle = shade(0x8fb0bd, (rnd() - .5) * .15); g.fillRect(i * s + 1.5, j * s + 1.5, s - 3, s - 3); }
+}, 1 / 0.25);
+
+const marble = tex(512, 512, (g, w, h) => {                 // 大理石
+  g.fillStyle = '#f2f1ee'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 18; i++) {
+    g.strokeStyle = `rgba(120,125,130,${.1 + rnd() * .25})`; g.lineWidth = .5 + rnd() * 2;
+    g.beginPath(); let x = rnd() * w, y = rnd() * h; g.moveTo(x, y);
+    for (let k = 0; k < 6; k++) { x += (rnd() - .3) * 120; y += (rnd() - .5) * 80; g.lineTo(x, y); }
+    g.stroke();
+  }
+});
+
+const brick = tex(512, 512, (g, w, h) => {                  // 紅磚牆
+  g.fillStyle = '#d9d2c8'; g.fillRect(0, 0, w, h);
+  const rows = 36, cols = 11, bh = h / rows, bw = w / cols;
+  for (let r = 0; r < rows; r++) for (let c = -1; c < cols; c++) {
+    g.fillStyle = shade(0x9c4a32, (rnd() - .5) * .12);
+    g.fillRect(c * bw + (r % 2) * bw / 2 + 1.5, r * bh + 1.5, bw - 3, bh - 3);
+  }
+});
+
+const chevron = tex(256, 256, (g, w, h) => {                // 床上的人字紋毯子
+  g.fillStyle = '#f4f4f4'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#8d8fa3'; g.lineWidth = 9;
+  for (let y = -32; y < h + 32; y += 32) { g.beginPath(); for (let x = 0; x <= w; x += 32) g.lineTo(x, y + ((x / 32) % 2 ? 16 : 0)); g.stroke(); }
+}, 3);
+
+const polka = tex(256, 256, (g, w, h) => {                  // 小孩床單的點點
+  g.fillStyle = '#f6f3ea'; g.fillRect(0, 0, w, h);
+  const cs = ['#e0614f', '#f2b134', '#4e9fd1', '#6cbf6a', '#8b5e3c'];
+  for (let i = 0; i < 40; i++) { g.fillStyle = cs[i % 5]; g.beginPath(); g.arc(rnd() * w, rnd() * h, 6 + rnd() * 5, 0, 7); g.fill(); }
+}, 2);
+polka.repeat.set(1.5, 3);
+
+const glassBlockTex = tex(256, 256, (g, w, h) => {          // 玻璃磚
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, w, h);
+  const s = w / 4;
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { g.fillStyle = '#bfe0ee'; g.fillRect(i * s + 5, j * s + 5, s - 10, s - 10); }
+});
+
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: .8, ...o });
+const M = {
+  wall: mat(0xf3f1ec, { side: THREE.DoubleSide }),
+  ceiling: mat(0xf7f6f3, { side: THREE.DoubleSide }),
+  marble: mat(0xffffff, { map: marble, roughness: .35, side: THREE.DoubleSide }),
+  brick: mat(0xffffff, { map: brick, side: THREE.DoubleSide }),
+  white: mat(0xf6f6f3, { roughness: .5 }),
+  trim: mat(0xfafafa, { roughness: .5 }),
+  oak: mat(0xd6b88e, { roughness: .6 }),
+  oakDark: mat(0xc19866, { roughness: .6 }),
+  walnut: mat(0x6e4a34, { roughness: .5 }),
+  black: mat(0x262626, { roughness: .5 }),
+  metal: mat(0xc9ccd0, { metalness: .8, roughness: .3 }),
+  mirror: mat(0xcfdde4, { roughness: .1, emissive: 0x8aa4b0, emissiveIntensity: .25 }),
+  sofa: mat(0x5f6762, { roughness: 1 }),
+  sofaCushion: mat(0x687069, { roughness: 1 }),
+  pillow: mat(0xe7e0ee, { roughness: 1 }),
+  beige: mat(0xd8ccb7, { roughness: 1 }),
+  beige2: mat(0xcfc3ad, { roughness: 1 }),
+  curtain: mat(0xcfc6b8, { roughness: 1 }),
+  duvet: mat(0xffffff, { map: chevron, roughness: 1 }),
+  polka: mat(0xffffff, { map: polka, roughness: 1 }),
+  sheet: mat(0xf1ede2, { roughness: 1 }),
+  gray: mat(0x8f969b),
+  concrete: mat(0x9a9a98),
+  kitchen: mat(0xe9e2d6, { roughness: .5 }),
+  fridge: mat(0xd7d9db, { roughness: .3, metalness: .35 }),
+  basin: mat(0xdedfdf, { roughness: .2 }),
+  blind: mat(0xffffff, { roughness: .6 }),
+  roller: mat(0xb7bec2, { roughness: 1 }),
+  cardboard: mat(0xb88a55),
+  green: mat(0x4f8a3c, { flatShading: true }),
+  screen: mat(0x16202e, { roughness: .2, emissive: 0x2a4a75, emissiveIntensity: .7 }),
+  lamp: mat(0xffffff, { emissive: 0xfff1d6, emissiveIntensity: 1.6 }),
+  led: mat(0xffffff, { emissive: 0xffc77a, emissiveIntensity: 2.5 }),
+  glass: new THREE.MeshStandardMaterial({ color: 0xdcebf2, transparent: true, opacity: .28, roughness: .05, emissive: 0xbcd9e8, emissiveIntensity: .35, side: THREE.DoubleSide, depthWrite: false }),
+  glassBlock: mat(0xffffff, { map: glassBlockTex, emissive: 0x9fcfe2, emissiveIntensity: .35, roughness: .2 }),
+};
+
+// =====================================================================
+// 4. 積木工具：所有東西都是用「方塊」和「圓柱」拼出來的
+// =====================================================================
+let PARENT = root;                                         // 積木要放進哪個群組
+// along：沿著一條線 a→b，從距離 s1 到 s2 放一塊方塊（牆、窗、櫃子都用它）
+function along(a, b, s1, s2, off, depth, z1, z2, m, { cast = true } = {}) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L;
+  const sm = (s1 + s2) / 2, cx = a[0] + ux * sm - uy * off, cy = a[1] + uy * sm + ux * off;
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry((s2 - s1) / 100, (z2 - z1) / 100, depth / 100), m);
+  mesh.position.set(cx / 100, (z1 + z2) / 200, -cy / 100);
+  mesh.rotation.y = Math.atan2(dy, dx);
+  mesh.castShadow = cast; mesh.receiveShadow = true;
+  PARENT.add(mesh);
+  return mesh;
+}
+// box：一般的方塊，給左下角(X1,Y1)、右上角(X2,Y2)、高度 Z1~Z2
+const box = (X1, Y1, X2, Y2, Z1, Z2, m, o) => along([X1, (Y1 + Y2) / 2], [X2, (Y1 + Y2) / 2], 0, X2 - X1, 0, Y2 - Y1, Z1, Z2, m, o);
+// cyl：圓柱（桌腳、馬桶、燈）
+function cyl(X, Y, r, Z1, Z2, m, rTop = r, seg = 24) {
+  const c = new THREE.Mesh(new THREE.CylinderGeometry(rTop / 100, r / 100, (Z2 - Z1) / 100, seg), m);
+  c.position.set(X / 100, (Z1 + Z2) / 200, -Y / 100);
+  c.castShadow = c.receiveShadow = true;
+  PARENT.add(c);
+  return c;
+}
+// floor：依多邊形頂點鋪一塊地板
+function floor(pts, m, z = 0) {
+  const g = new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x / 100, y / 100))));
+  g.rotateX(-Math.PI / 2);
+  const f = new THREE.Mesh(g, m);
+  f.position.y = z / 100;
+  f.receiveShadow = true;
+  root.add(f);
+  return f;
+}
+// wall：從 a 蓋到 b 的牆，openings 是門窗開口（s1~s2 = 從起點量的距離）
+// inside = 1 表示「牆的左手邊是室內」，-1 則相反（決定窗簾放哪一側）
+function wall(a, b, t, ops = [], m = M.wall, inside = 1) {
+  const L = Math.hypot(b[0] - a[0], b[1] - a[1]), nc = { cast: false };
+  let s = 0;
+  ops.sort((p, q) => p.s1 - q.s1);
+  for (const o of ops) {
+    if (o.s1 > s) along(a, b, s, o.s1, 0, t, 0, H, m, nc);
+    if (o.bottom > 0) along(a, b, o.s1, o.s2, 0, t, 0, o.bottom, m, nc);
+    along(a, b, o.s1, o.s2, 0, t, o.top, H, m, nc);
+    if (o.win) {
+      along(a, b, o.s1, o.s2, 0, 2, o.bottom, o.top, o.glassblock ? M.glassBlock : M.glass, nc);
+      along(a, b, o.s1 - 3, o.s2 + 3, inside * (t / 2 + 2), 5, o.bottom - 3, o.bottom, M.trim, nc);
+      if (o.blinds) for (let z = o.bottom + 4; z < o.top - 2; z += 5) along(a, b, o.s1 + 2, o.s2 - 2, inside * (t / 2 + 5), 5, z, z + .8, M.blind, nc);
+      if (o.roller) along(a, b, o.s1 + 2, o.s2 - 2, inside * (t / 2 + 3), 1, o.bottom + (o.top - o.bottom) * .08, o.top + 5, M.roller, nc);
+      if (o.curtain) {
+        along(a, b, o.s1 - 30, o.s1 + 8, inside * (t / 2 + 8), 10, 2, H - 8, M.curtain);
+        along(a, b, o.s2 - 8, o.s2 + 30, inside * (t / 2 + 8), 10, 2, H - 8, M.curtain);
+      }
+    } else {                                              // 門框
+      along(a, b, o.s1 - 4, o.s1, 0, t + 2, 0, o.top, M.trim, nc);
+      along(a, b, o.s2, o.s2 + 4, 0, t + 2, 0, o.top, M.trim, nc);
+      along(a, b, o.s1 - 4, o.s2 + 4, 0, t + 2, o.top, o.top + 4, M.trim, nc);
+    }
+    s = o.s2;
+  }
+  if (s < L) along(a, b, s, L, 0, t, 0, H, m, nc);
+}
+const win = (s1, s2, bottom, top, extra = {}) => ({ s1, s2, bottom, top, win: true, ...extra });
+const door = (s1, s2) => ({ s1, s2, bottom: 0, top: 210 });
+
+// =====================================================================
+// 5. 格局：依照平面圖（右三角形，下緣 1405cm，右緣約 1008cm）
+//    房子裡的隔間牆幾乎都跟「斜邊窗牆」平行或垂直，
+//    所以另外用一套「沿斜邊」的座標來擺放比較直覺：
+//    u = 沿著斜邊、從左邊尖角量過去的距離
+//    v = 從斜邊往屋內量進來的深度
+// =====================================================================
+const A = [0, 0], B = [1405, 0], C = [1405, 1008];
+const TH = Math.atan2(1008, 1405), CS = Math.cos(TH), SN = Math.sin(TH);
+const UV = (u, v) => [CS * u + SN * v, SN * u - CS * v];   // (u,v) → 平面圖 (X,Y)
+const G = new THREE.Group();                               // 沿斜邊轉正的群組，家具放這裡
+G.rotation.y = TH;
+root.add(G);
+const ub = (u1, v1, u2, v2, z1, z2, m, o) => box(u1, -v2, u2, -v1, z1, z2, m, o);
+const uc = (u, v, r, z1, z2, m, rt, seg) => cyl(u, -v, r, z1, z2, m, rt, seg);
+const uwall = (u1, v1, u2, v2, ...rest) => wall(UV(u1, v1), UV(u2, v2), ...rest);
+
+// 重要的分界（單位 cm）
+const U_BIG = 330;      // 大廁所的牆
+const U_BATH = 437;     // 小廁所的牆（廚房從這裡開始）
+const V_WC = 150;       // 小廁所靠內側的牆
+const U_SHELF = 780;    // 書櫃牆 + 玻璃拉門（餐廳｜客廳）
+const U_TV = 1195;      // 電視牆（客廳｜主臥）
+const V_LIV = 335;      // 客廳靠內側的牆（大門在這面）
+const U_STORE = 1520;   // 主臥｜儲物間
+const L = [630, 0], R = [891, 0], T = UV(U_SHELF, 332);   // 三角形陽台
+const KX = 1105, MBY = 441;                                // 小孩房西牆、主臥南牆
+const H1 = UV(1100, V_LIV), H2 = UV(1100, 430), H3 = UV(U_TV, 430 - 18), H4 = UV(U_TV, V_LIV);  // 走道四角
+
+// --- 地板 ---
+const wood = c => new THREE.MeshStandardMaterial({ map: planks(c), roughness: .7 });
+floor([A, B, C], wood(0xc6c6c2));                                                                  // 客廳：淺灰木地板
+floor([A, UV(U_BIG, 0), UV(U_BIG, U_BIG * SN / CS)], new THREE.MeshStandardMaterial({ map: marble, roughness: .35 }), .3);   // 大廁所
+floor([A, UV(150, 0), UV(150, 150 * SN / CS)], new THREE.MeshStandardMaterial({ map: mosaic, roughness: .4 }), .5);          // 淋浴區
+floor([UV(U_BIG, 0), UV(U_BATH, 0), UV(U_BATH, V_WC), UV(U_BIG, V_WC)], new THREE.MeshStandardMaterial({ map: marble, roughness: .35 }), .3);  // 小廁所
+floor([UV(U_BATH, 0), UV(U_SHELF, 0), T, L, UV(U_BIG, U_BIG * SN / CS), UV(U_BIG, V_WC), UV(U_BATH, V_WC)],
+      new THREE.MeshStandardMaterial({ map: tiles('#b9b8b3', .49), roughness: .6 }), .3);        // 廚房餐廳洗手台：49cm 磚
+floor([L, R, T], new THREE.MeshStandardMaterial({ map: tiles('#9c9a94', .3), roughness: .8 }), .3);  // 陽台
+floor([R, [KX, 0], [KX, 292], H2, H1, T], M.concrete, .3);                                        // 公共樓梯間
+floor([H1, H2, H3, H4], wood(0xc6c6c2), .3);                                                       // 走道
+floor([UV(U_TV, 0), UV(U_STORE, 0), UV(U_STORE, 292), [1405, MBY], UV(U_TV, 315)], wood(0xd9c2a1), .3);   // 主臥
+floor([UV(U_STORE, 0), C, UV(U_STORE, 292)], wood(0xcdb894), .3);                                 // 儲物間
+floor([[KX, 0], [1405, 0], [1405, MBY], H3, H2, [KX, 292]], wood(0xdcc8aa), .3);                  // 小孩房
+const ceiling = floor([A, B, C], M.ceiling, H);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), mat(0xdfe4e8));
+ground.rotation.x = -Math.PI / 2; ground.position.y = -.02; ground.receiveShadow = true;
+scene.add(ground);
+
+// --- 外牆（厚 20cm）---
+wall(A, B, 20, [win(1180, 1300, 90, 215, { roller: true })]);                       // 下緣：小孩房窗（灰色捲簾）
+wall(B, C, 20);                                                                     // 右緣
+wall(A, C, 20, [                                                                    // 斜邊：一整排窗
+  win(90, 180, 130, 200, { glassblock: true }),                                     // 大廁所小窗
+  win(345, 425, 90, 230, { glassblock: true }),                                     // 小廁所玻璃磚
+  win(830, 1100, 80, 230, { blinds: true }),                                        // 客廳大窗（百葉）
+  win(1290, 1470, 60, 230, { curtain: true }),                                      // 主臥（窗簾）
+], M.wall, -1);
+
+// --- 內牆 ---
+uwall(U_BIG, 0, U_BIG, U_BIG * SN / CS, 12, [door(155, 225)], M.marble);            // 大廁所
+along(UV(150, 0), UV(150, 100), 10, 98, 0, 1, 0, 200, M.glass, { cast: false });    // 淋浴玻璃
+uwall(U_BATH, 0, U_BATH, V_WC, 12, [], M.marble);                                   // 小廁所
+uwall(U_BIG, V_WC, U_BATH, V_WC, 12, [door(25, 95)], M.marble);
+wall(L, T, 12, [door(40, 210)]);                                                    // 陽台門
+wall(T, R, 12, [win(25, 165, 90, 210)]);                                            // 陽台窗戶
+uwall(U_SHELF, V_LIV, 1100, V_LIV, 15, [door(160, 240)]);                           // 大門（樓梯間 → 客廳）
+wall(H1, H2, 15);                                                                   // 樓梯間 | 走道
+wall([KX, 292], H2, 12);
+wall([KX, 0], [KX, 292], 12);                                                       // 小孩房西牆
+wall(H2, H3, 12, [door(12, 88)]);                                                   // 小孩房門
+uwall(U_TV, 0, U_TV, V_LIV, 15, [door(240, 305)]);                                  // 電視牆 + 主臥門
+uwall(U_TV, V_LIV, U_TV, 430 - 18, 15, [], M.brick);                                // 紅磚牆（走道）
+wall(UV(U_TV, 315), [1405, MBY], 12);                                               // 主臥 | 小孩房
+uwall(U_STORE, 0, U_STORE, 292, 12, [door(25, 100)]);                               // 儲物間
+
+// =====================================================================
+// 6. 家具
+// =====================================================================
+const bookColors = [0x2f4b7c, 0xc0392b, 0xe5c07b, 0x3a7d44, 0xf2f2f2, 0x222222, 0x8e44ad, 0xd35400, 0x16a085, 0x7f8c8d];
+function books(X1, X2, Y1, Y2, z, hMin, hMax, gapChance = .25) {
+  let y = Y1;
+  while (y < Y2 - 3) {
+    const w = 2 + rnd() * 4;
+    if (rnd() < gapChance) { y += 6 + rnd() * 15; continue; }
+    box(X1, y, X2, Math.min(y + w, Y2), z, z + hMin + rnd() * (hMax - hMin), mat(bookColors[Math.floor(rnd() * bookColors.length)]));
+    y += w + .3;
+  }
+}
+function chair(X, Y, face) {
+  box(X - 21, Y - 20, X + 21, Y + 20, 44, 48, M.black);
+  for (const [dx, dy] of [[-17, -16], [17, -16], [-17, 16], [17, 16]]) cyl(X + dx, Y + dy, 1.5, 0, 44, M.oakDark);
+  const by = Y - face * 19;
+  box(X - 21, by - 2, X + 21, by + 2, 52, 74, M.oakDark);
+  cyl(X - 19, by, 1.5, 44, 74, M.oakDark); cyl(X + 19, by, 1.5, 44, 74, M.oakDark);
+}
+
+PARENT = G;   // ↓ 以下用 u, v 座標
+
+// --- 書櫃牆（書朝客廳 / 電視牆）+ 上方橫向 CD 櫃 + 3 片玻璃拉門 ---
+const PU = U_SHELF;
+ub(PU - 20, 10, PU - 18, 118, 0, 220, M.oak);                  // 背板在廚房那側
+ub(PU - 20, 10, PU + 20, 13, 0, H, M.oak);                     // 側板
+ub(PU - 20, 115, PU + 20, 118, 0, 220, M.oak);
+for (let z = 0; z <= 175; z += 35) {
+  ub(PU - 18, 13, PU + 20, 115, z, z + 2, M.oak);
+  if (z < 175) books(PU - 14, PU + 16, -112, -16, z + 2, 18, 28);
+}
+ub(PU - 20, 10, PU + 20, 340, 220, 232, M.oak);                // 橫向櫃：橫跨整面
+ub(PU - 20, 10, PU - 18, 340, 232, H, M.oak);
+for (const z of [256, 277]) ub(PU - 20, 10, PU + 20, 340, z, z + 3, M.oak);
+for (let v = 80; v < 340; v += 85) ub(PU - 20, v, PU + 20, v + 2, 232, H, M.oak);
+books(PU - 14, PU + 14, -336, -14, 232, 13, 15, .35);          // CD
+books(PU - 14, PU + 14, -336, -14, 259, 13, 15, .35);
+ub(PU - 20, 325, PU + 20, 340, 0, H, M.oak);                   // 開口旁的木框
+for (const [v1, v2, du] of [[118, 165, -4], [160, 210, 2], [205, 255, -4]]) {
+  ub(PU + du, v1, PU + du + 1, v2, 0, 220, M.glass, { cast: false });
+  ub(PU + du - 1, v1, PU + du + 2, v1 + 2, 0, 220, M.metal);
+  ub(PU + du - 1, v2 - 2, PU + du + 2, v2, 0, 220, M.metal);
+}
+
+// --- 廚房（依廚具立面圖，全長 339cm）：水槽 80｜抽屜 53｜瓦斯爐 80｜冰箱 64｜烤箱櫃 60 ---
+const K0 = U_BATH + 3;
+ub(K0, 10, K0 + 213, 70, 0, 12, M.walnut);
+ub(K0, 10, K0 + 213, 70, 12, 86, M.kitchen);
+ub(K0 - 2, 8, K0 + 215, 72, 86, 90, M.white);
+ub(K0 + 15, 25, K0 + 70, 60, 86.5, 90.5, M.metal);              // 水槽
+uc(K0 + 45, 16, 1.5, 90, 118, M.metal);
+ub(K0 + 140, 20, K0 + 205, 62, 90, 91, M.black);                // 瓦斯爐
+for (const [du, dv] of [[155, 32], [190, 32], [172, 50]]) uc(K0 + du, dv, 5, 91, 92, M.metal);
+for (let u = K0 + 5; u < K0 + 210; u += 40) ub(u, 70, u + 28, 71, 72, 74, M.metal);
+ub(K0, 10, K0 + 213, 45, 147, 227, M.kitchen);                  // 吊櫃
+ub(K0 + 2, 44, K0 + 78, 46, 150, 185, M.black);                 // 烘碗機
+ub(K0 + 133, 10, K0 + 213, 50, 140, 147, M.metal);              // 排油煙機
+ub(K0 + 215, 10, K0 + 279, 78, 0, 180, M.fridge);               // 冰箱（就在瓦斯爐旁）
+ub(K0 + 246, 78, K0 + 248, 80, 90, 170, M.metal);               // 冰箱門縫 + 把手
+ub(K0 + 215, 78, K0 + 279, 79, 115, 116, M.metal);
+ub(K0 + 215, 10, K0 + 279, 70, 180, 227, M.kitchen);
+ub(K0 + 279, 10, K0 + 339, 70, 0, 227, M.kitchen);              // 烤箱櫃
+ub(K0 + 284, 69, K0 + 334, 71, 88, 138, M.black); ub(K0 + 284, 69, K0 + 334, 71, 140, 190, M.black);
+
+// --- 餐廳 ---
+ub(515, 160, 645, 240, 72, 76, M.walnut);
+for (const [u, v] of [[518, 163], [639, 163], [518, 234], [639, 234]]) ub(u, v, u + 3, v + 3, 0, 72, M.black);
+const uchair = (u, v, faceV) => chair(u, -v, -faceV);
+uchair(550, 135, 1); uchair(610, 135, 1); uchair(550, 265, -1); uchair(610, 265, -1);
+
+// --- 客廳 ---
+ub(815, 70, 900, 250, 15, 40, M.sofa);                          // 灰綠沙發（背對書櫃牆、面向電視）
+ub(815, 70, 837, 250, 15, 85, M.sofa);
+ub(815, 70, 900, 85, 15, 62, M.sofa); ub(815, 235, 900, 250, 15, 62, M.sofa);
+ub(837, 86, 898, 159, 40, 47, M.sofaCushion); ub(837, 161, 898, 234, 40, 47, M.sofaCushion);
+for (const [u, v] of [[820, 75], [895, 75], [820, 245], [895, 245]]) uc(u, v, 1.5, 0, 15, M.oak, 2.2);
+ub(838, 190, 852, 230, 45, 80, M.pillow); ub(838, 160, 850, 192, 45, 76, mat(0xd9e6ef));
+const TU = 955, TV = 215;
+uc(TU, TV, 25, 46, 50, M.white, 25, 40); uc(TU, TV, 25, 50, 53, M.white, 25, 40); uc(TU, TV, 22, 50.5, 53.5, M.white, 22, 40);
+for (let k = 0; k < 3; k++) { const a = k * 2.094 + .5; uc(TU + Math.cos(a) * 13, TV + Math.sin(a) * 13, 1.6, 0, 46, M.oak, 2.2); }
+ub(1148, 80, 1186, 200, 8, 32, M.white);                        // 電視櫃
+ub(1148, 80, 1186, 200, 32, 50, M.oak);
+for (const [u, v] of [[1151, 83], [1183, 83], [1151, 197], [1183, 197]]) uc(u, v, 1.2, 0, 8, M.metal);
+ub(1155, 115, 1170, 165, 50, 56, M.black);
+ub(1180, 82, 1186, 198, 105, 172, M.black);
+ub(1179.5, 85, 1180, 195, 108, 169, M.screen, { cast: false });
+ub(1162, 212, 1182, 232, 0, 25, M.white);
+for (let k = 0; k < 5; k++) {
+  const leaf = new THREE.Mesh(new THREE.IcosahedronGeometry(.09 + rnd() * .05, 0), M.green);
+  leaf.position.set((1172 + (rnd() - .5) * 20) / 100, (40 + k * 9) / 100, (222 + (rnd() - .5) * 20) / 100);
+  leaf.castShadow = true; G.add(leaf);
+}
+uc(1172, 222, 1, 25, 70, mat(0x6b5a3a));
+uc(1172, 35, 14, 0, 32, M.white);                               // 小電扇
+ub(1100, 10, 1188, 32, 235, 262, M.white);                      // 冷氣
+
+// --- 大廁所（淋浴 + 馬桶）、小廁所（只有馬桶）---
+uc(70, 20, 1.5, 0, 200, M.metal); uc(70, 32, 10, 195, 198, M.metal);
+function toilet(u) {
+  ub(u - 20, 10, u + 20, 28, 38, 78, M.white);
+  uc(u, 55, 15, 0, 38, M.white, 18); uc(u, 55, 19, 38, 41, M.white);
+  ub(u - 18, 28, u + 18, 32, 41, 82, M.white);
+}
+toilet(265); toilet(385);
+
+// --- 主臥（床頭靠儲物間的牆、床朝電視牆；左邊窗簾窗、右邊白色桌子）---
+const BV = 160;
+ub(1504, BV - 80, 1514, BV + 80, 0, 110, M.oak);                // 床頭板
+ub(1502, BV - 78, 1504, BV + 78, 106, 108, M.led, { cast: false });
+ub(1307, BV - 78, 1504, BV + 78, 0, 30, M.oak);                 // 床架
+ub(1305, BV - 70, 1307, BV + 70, 4, 26, M.white);
+ub(1312, BV - 73, 1500, BV + 73, 30, 52, M.beige);
+ub(1303, BV - 76, 1420, BV + 76, 50, 57, M.duvet);              // 人字紋毯
+ub(1462, BV - 70, 1497, BV - 2, 52, 64, M.beige2); ub(1462, BV + 2, 1497, BV + 70, 52, 64, M.beige2);
+const art = [0xc9b38a, 0x8aa1b5, 0x6e7f6a, 0xb59c8f, 0x9aa7b0];
+for (const [v1, v2, z1, z2] of [[100, 135, 190, 225], [145, 185, 195, 230], [195, 220, 200, 228], [85, 110, 150, 178], [140, 220, 140, 180]]) {
+  ub(1512, v1, 1514, v2, z1, z2, M.black);
+  ub(1511.5, v1 + 3, 1512, v2 - 3, z1 + 3, z2 - 3, mat(art.pop() ?? 0x999999));
+}
+ub(1420, 250, 1480, 298, 72, 76, M.white);                      // 白色桌子
+ub(1425, 252, 1475, 296, 60, 72, M.white);
+for (const [u, v] of [[1421, 251], [1476, 251], [1421, 294], [1476, 294]]) ub(u, v, u + 3, v + 3, 0, 72, M.white);
+ub(1203, 110, 1243, 210, 0, 45, M.white);                       // 主臥電視
+ub(1203, 105, 1209, 215, 105, 170, M.black);
+ub(1209, 108, 1209.5, 212, 108, 167, M.screen, { cast: false });
+for (let k = 0; k < 4; k++) ub(1560, 15 + k * 30, 1600, 40 + k * 30, 0, 200, M.white);   // 儲物間層架
+
+// --- 天花板燈 ---
+for (const [u, v, r] of [[900, 120, 8], [1050, 120, 8], [900, 260, 8], [1050, 260, 8], [580, 200, 12], [1400, 160, 20], [200, 90, 10], [385, 80, 8]])
+  uc(u, v, r, H - 6, H, M.lamp).castShadow = false;
+
+PARENT = root;   // ↓ 以下用平面圖 X, Y 座標
+
+// --- 洗手台（兩間廁所外面、靠下緣外牆；大理石牆 + 木頭鏡櫃）---
+box(406, 10, 515, 11.5, 85, 230, M.marble);
+box(410, 10, 510, 58, 10, 85, M.white);
+box(408, 10, 512, 60, 85, 90, M.white);
+box(425, 22, 485, 52, 86, 90.5, M.basin);
+cyl(455, 15, 1.5, 90, 105, M.metal);
+for (const x of [415, 462]) box(x, 58, x + 40, 60, 60, 62, M.metal);
+box(410, 10, 510, 24, 120, 195, M.oak);
+box(418, 24, 502, 25, 122, 193, M.mirror);
+
+// --- 陽台 ---
+box(660, 15, 720, 75, 0, 85, M.white);                          // 洗衣機
+cyl(690, 45, 22, 85, 86, mat(0xbfc5c9));
+box(840, 15, 870, 45, 0, 30, mat(0x8d6e52));                    // 盆栽
+for (let k = 0; k < 3; k++) {
+  const leaf = new THREE.Mesh(new THREE.IcosahedronGeometry(.12, 0), M.green);
+  leaf.position.set(8.55 + (rnd() - .5) * .15, .45 + k * .1, -.3);
+  root.add(leaf);
+}
+
+// --- 小孩房（左邊書桌、中間雙層床 + 木梯、盡頭窗戶 + 冷氣、兩個衣櫃）---
+box(1240, 12, 1338, 16, 0, 178, M.white);
+box(1240, 214, 1338, 218, 0, 178, M.white);
+box(1240, 16, 1338, 214, 12, 28, M.oak);
+box(1244, 18, 1336, 212, 28, 42, M.polka);
+box(1240, 16, 1338, 214, 122, 138, M.oak);
+box(1244, 18, 1336, 212, 138, 152, M.sheet);
+box(1240, 16, 1244, 110, 138, 178, M.white); box(1240, 165, 1244, 214, 138, 178, M.white);
+box(1334, 16, 1338, 214, 138, 178, M.white);
+const ladder = new THREE.Group();
+const lean = Math.atan2(36, 140), LL = Math.hypot(36, 140) / 100;
+for (const z of [-.2, .2]) { const r = new THREE.Mesh(new THREE.BoxGeometry(.04, LL, .03), M.oak); r.position.z = z; r.castShadow = true; ladder.add(r); }
+for (let k = 0; k < 4; k++) { const r = new THREE.Mesh(new THREE.BoxGeometry(.03, .03, .4), M.oak); r.position.y = -LL / 2 + .3 + k * .3; r.castShadow = true; ladder.add(r); }
+ladder.position.set(12.22, .7, -1.38); ladder.rotation.z = -lean;
+root.add(ladder);
+box(1340, 230, 1395, 360, 72, 76, M.oak);                       // 書桌（靠右牆）
+box(1342, 232, 1393, 280, 0, 72, M.oak);
+box(1342, 354, 1346, 358, 0, 72, M.oak);
+box(1377, 230, 1395, 360, 76, 150, M.white);
+for (const z of [100, 125]) box(1377, 232, 1395, 358, z, z + 1.5, M.white);
+books(1379, 1393, 235, 355, 77.5, 15, 22, .4);
+books(1379, 1393, 235, 355, 101.5, 15, 22, .4);
+box(1282, 275, 1322, 315, 44, 49, M.gray);
+box(1278, 275, 1283, 315, 55, 85, M.gray);
+for (const [x, y] of [[1285, 278], [1319, 278], [1285, 312], [1319, 312]]) cyl(x, y, 1.6, 0, 44, M.oak);
+box(1190, 10, 1290, 32, 225, 255, M.white);                     // 冷氣
+box(1215, 372, 1398, 434, 0, 230, M.white);                     // 衣櫃 1（北側）
+for (const x of [1260, 1305, 1350]) box(x, 370, x + 2, 372, 90, 140, M.oak);
+box(1111, 150, 1170, 285, 0, 230, M.white);                     // 衣櫃 2（西側）
+box(1170, 215, 1172, 217, 90, 140, M.oak);
+cyl(1260, 200, 25, H - 8, H, M.lamp).castShadow = false;
+
+// --- 主臥衣櫃（靠主臥南牆）---
+box(1240, 447, 1398, 507, 0, 230, M.white);
+
+// --- 樓梯間（公共空間，示意）---
+for (let i = 0; i < 9; i++) box(960, 20 + i * 26, 1080, 46 + i * 26, 0, (i + 1) * 17.5, M.concrete);
+
+// =====================================================================
+// 7. 燈光
+// =====================================================================
+scene.add(new THREE.HemisphereLight(0xffffff, 0xd8d0c4, 1.5));
+const sun = new THREE.DirectionalLight(0xfff4e0, 1.6);
+sun.position.set(-4, 14, -7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10, near: 1, far: 40 });
+sun.shadow.bias = -.0005; sun.shadow.normalBias = .02;
+scene.add(sun);
+const WU = (u, v, z) => W(...UV(u, v), z);
+for (const p of [WU(980, 170, 250), WU(590, 180, 250), WU(1400, 160, 250), W(1260, 200, 250), WU(220, 90, 250), W(460, 100, 250)]) {
+  const l = new THREE.PointLight(0xffe0b5, 5, 7, 1.5);
+  l.position.copy(p);
+  scene.add(l);
+}
+const ledLight = new THREE.PointLight(0xffc77a, 1.5, 2.5, 1.5);
+ledLight.position.copy(WU(1490, BV, 115));
+scene.add(ledLight);
+
+// =====================================================================
+// 8. 房間名稱標籤
+// =====================================================================
+const labels = [['大廁所', UV(200, 80)], ['小廁所', UV(385, 75)], ['洗手台', [460, 70]], ['廚房', UV(600, 40)],
+                ['餐廳', UV(580, 200)], ['陽台', [770, 50]], ['客廳', UV(1000, 170)], ['大門', UV(980, 360)],
+                ['主臥室', UV(1380, 160)], ['儲物間', UV(1610, 90)], ['小孩房', [1260, 120]],
+                ['樓梯間', [1000, 130]]]
+  .map(([t, [X, Y]]) => {
+    const d = document.createElement('div'); d.className = 'label'; d.textContent = t;
+    document.getElementById('labels').appendChild(d);
+    return { d, p: W(X, Y, 130) };
+  });
+
+// =====================================================================
+// 9. 視角切換：全景 + 每個房間（像走進去看）
+// =====================================================================
+const VIEWS = {
+  overview: { name: '🏠 全景',     pos: new THREE.Vector3(2.5, 9.5, 8.5), tgt: new THREE.Vector3(0, 0, -.3), cut: true },
+  living:   { name: '🛋️ 客廳',     pos: WU(1160, 290, 150), tgt: WU(800, 110, 120) },
+  sofa:     { name: '📺 坐沙發',   pos: WU(875, 160, 110),  tgt: WU(1195, 140, 130) },
+  dining:   { name: '🍽️ 餐廚',     pos: WU(770, 295, 160),  tgt: WU(470, 90, 100) },
+  master:   { name: '🛏️ 主臥',     pos: WU(1225, 150, 155), tgt: WU(1520, 165, 90) },
+  kids:     { name: '🧸 小孩房',   pos: W(1185, 300, 150),  tgt: W(1300, 20, 100) },
+  bath:     { name: '🚿 洗手台',   pos: WU(620, 260, 160),  tgt: W(460, 30, 110) },
+};
+let mode = 'overview', cutaway = true, spin = true, tween = null;
+const clipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1.3);   // 剖面：把 1.3 公尺以上切掉
+function setCut(on) {
+  cutaway = on;
+  renderer.clippingPlanes = on ? [clipPlane] : [];
+  document.getElementById('cut').classList.toggle('on', on);
+}
+const viewBox = document.getElementById('views');
+for (const [k, v] of Object.entries(VIEWS)) {
+  const b = document.createElement('button'); b.textContent = v.name; b.dataset.k = k;
+  b.onclick = () => go(k);
+  viewBox.appendChild(b);
+}
+function go(k) {
+  mode = k;
+  const v = VIEWS[k];
+  setCut(!!v.cut);
+  tween = { t: 0, p0: camera.position.clone(), t0: controls.target.clone(), p1: v.pos, t1: v.tgt };
+  for (const b of viewBox.children) b.classList.toggle('on', b.dataset.k === k);
+}
+document.getElementById('cut').onclick = () => setCut(!cutaway);
+document.getElementById('spin').onclick = e => { spin = !spin; e.target.classList.toggle('on', spin); };
+controls.addEventListener('start', () => { if (tween) tween = null; });
+
+camera.position.copy(VIEWS.overview.pos);
+controls.target.copy(VIEWS.overview.tgt);
+go('overview');
+tween = null;
+
+// =====================================================================
+// 10. 每一格畫面要做的事
+// =====================================================================
+const clock = new THREE.Clock();
+const ease = t => t < .5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+function animate() {
+  const dt = clock.getDelta();
+  if (tween) {
+    tween.t = Math.min(1, tween.t + dt / 1.6);
+    const e = ease(tween.t);
+    camera.position.lerpVectors(tween.p0, tween.p1, e);
+    controls.target.lerpVectors(tween.t0, tween.t1, e);
+    if (tween.t >= 1) tween = null;
+  }
+  controls.autoRotate = spin && mode === 'overview' && !tween;
+  controls.update();
+  ceiling.visible = !cutaway;
+
+  for (const l of labels) {
+    const v = l.p.clone().project(camera);
+    const show = mode === 'overview' && v.z < 1;
+    l.d.style.display = show ? 'block' : 'none';
+    if (show) { l.d.style.left = (v.x + 1) / 2 * innerWidth + 'px'; l.d.style.top = (1 - v.y) / 2 * innerHeight + 'px'; }
+  }
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+animate();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
